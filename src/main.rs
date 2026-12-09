@@ -4,6 +4,10 @@
 //! Midulive: alternativa nativa a OBS para macOS. Todo el código `unsafe` (FFI con
 //! los frameworks del sistema) vive en `crates/platform`, tras APIs seguras.
 #![forbid(unsafe_code)]
+// Fuera de macOS el backend de `platform` es el stub, cuyos tipos (frames, GPU,
+// sesiones) no tienen valores: el compilador ve inalcanzable todo lo que viene
+// después de crearlos. Es esperado hasta que exista un backend real.
+#![cfg_attr(not(target_os = "macos"), allow(unreachable_code, unused_variables, unused_mut, clippy::drop_non_drop))]
 
 #[macro_use]
 mod i18n;
@@ -32,11 +36,17 @@ fn main() {
         relaunch_with_env("Malloc", "1");
     }
     logging::init();
+    // En macOS el texto es «macOS <versión>»; en otros sistemas, su nombre y versión si se conoce.
+    let os = if cfg!(target_os = "macos") {
+        format!("macOS {}", platform::system::os_version())
+    } else {
+        format!("{} {}", std::env::consts::OS, platform::system::os_version()).trim_end().to_string()
+    };
     log::info!(
-        "Midulive {} · macOS {} · {}",
+        "Midulive {} · {} · {}",
         env!("CARGO_PKG_VERSION"),
-        platform::process::sysctl_string("kern.osproductversion").unwrap_or_default(),
-        platform::process::sysctl_string("machdep.cpu.brand_string").unwrap_or_default(),
+        os,
+        platform::system::cpu_brand(),
     );
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--import-obs") {
@@ -47,18 +57,14 @@ fn main() {
         // (AVFoundation lo necesita para entregar muestras).
         std::thread::spawn(move || std::process::exit(selftest::run(&args)));
         // Las fuentes de navegador necesitan NSApplication (sin icono en el Dock).
-        if let Some(mtm) = objc2::MainThreadMarker::new() {
-            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
-        }
-        objc2_core_foundation::CFRunLoop::run();
-        return;
+        platform::system::run_headless();
     }
     ui::run();
 }
 
 /// Reemplaza el proceso por el mismo ejecutable, con los mismos argumentos y
 /// `key=value` en el entorno. Sólo vuelve si no se pudo (y se sigue sin ella).
+#[cfg(unix)]
 fn relaunch_with_env(key: &str, value: &str) {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return };
@@ -67,3 +73,7 @@ fn relaunch_with_env(key: &str, value: &str) {
     let error = std::process::Command::new(&exe).arg0(arg0).args(args).env(key, value).exec();
     eprintln!("[WARN] No se pudo relanzar con {key}={value}: {error}");
 }
+
+/// Sin `exec` (Windows) no hay nada que relanzar: el asignador de WebKit es cosa de macOS.
+#[cfg(not(unix))]
+fn relaunch_with_env(_key: &str, _value: &str) {}
